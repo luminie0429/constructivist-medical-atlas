@@ -95,47 +95,69 @@ def matte_from_black(im: Image.Image) -> Image.Image:
 
 
 def matte_from_white(im: Image.Image) -> Image.Image:
-    """Exterior flood-fill alpha removal from pure-white background, protecting warm-sand interior facets."""
+    """Exterior flood-fill + enclosed pure-white pocket removal, protecting warm-sand facets & thin fissures."""
     arr = np.array(im.convert("RGB"), dtype=np.float32)
     h, w, _ = arr.shape
     minc = arr.min(axis=2)
-    is_near_white = minc >= 240
+    maxc = arr.max(axis=2)
+    chroma = maxc - minc
 
-    # Flood-fill connected exterior pure-white region starting from all 4 border edges
+    # Pure achromatic near-white: background & enclosed empty pockets trapped inside closed compass rings/domes.
+    # Warm-sand / ivory mineral facets (#E4D0A3, #DFD4C2, #ECE2CA, #E8E1D2) remain safely colored/protected.
+    is_pure_white = (minc >= 238) & (chroma <= 12)
+
     bg = np.zeros((h, w), dtype=bool)
+    visited = np.zeros((h, w), dtype=bool)
     q = deque()
     for x in range(w):
-        if is_near_white[0, x] and not bg[0, x]:
-            bg[0, x] = True
-            q.append((0, x))
-        if is_near_white[h - 1, x] and not bg[h - 1, x]:
-            bg[h - 1, x] = True
-            q.append((h - 1, x))
+        for y in (0, h - 1):
+            if is_pure_white[y, x] and not visited[y, x]:
+                visited[y, x] = True
+                bg[y, x] = True
+                q.append((y, x))
     for y in range(h):
-        if is_near_white[y, 0] and not bg[y, 0]:
-            bg[y, 0] = True
-            q.append((y, 0))
-        if is_near_white[y, w - 1] and not bg[y, w - 1]:
-            bg[y, w - 1] = True
-            q.append((y, w - 1))
+        for x in (0, w - 1):
+            if is_pure_white[y, x] and not visited[y, x]:
+                visited[y, x] = True
+                bg[y, x] = True
+                q.append((y, x))
 
     while q:
         cy, cx = q.popleft()
         for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
-            if 0 <= ny < h and 0 <= nx < w and not bg[ny, nx] and is_near_white[ny, nx]:
+            if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and is_pure_white[ny, nx]:
+                visited[ny, nx] = True
                 bg[ny, nx] = True
                 q.append((ny, nx))
 
+    # Remove enclosed pure-white pockets (>= 60 px) trapped inside closed compass arcs, incubator domes, or vessel arches
+    ys, xs = np.where(is_pure_white & (~visited))
+    for sy, sx in zip(ys.tolist(), xs.tolist()):
+        if visited[sy, sx]:
+            continue
+        comp = []
+        visited[sy, sx] = True
+        cq = deque([(sy, sx)])
+        while cq:
+            cy, cx = cq.popleft()
+            comp.append((cy, cx))
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and is_pure_white[ny, nx]:
+                    visited[ny, nx] = True
+                    cq.append((ny, nx))
+        if len(comp) >= 60:
+            for cy, cx in comp:
+                bg[cy, cx] = True
+
     body = ~bg
-    # Smooth 2px anti-alias boundary around exterior edge
+    # Smooth 2px anti-alias boundary around exterior & interior pocket edges
     eroded = np.array(Image.fromarray(body.astype(np.uint8) * 255, "L").filter(ImageFilter.MinFilter(3))) > 127
     aa_ring = body & (~eroded)
     fill_rgb = decontaminate_edges(arr, eroded, steps=3)
 
     out_rgb = arr.copy()
     out_a = np.where(body, 255.0, 0.0)
-    # Soft alpha proportional to darkness relative to white on the 1-2px outer rim
-    rim_a = np.clip((248.0 - minc) / 36.0, 0.0, 1.0) * 255.0
+    rim_a = np.clip((248.0 - minc) / 38.0, 0.0, 1.0) * 255.0
     out_rgb[aa_ring] = fill_rgb[aa_ring]
     out_a[aa_ring] = np.minimum(out_a[aa_ring], rim_a[aa_ring])
 
